@@ -1,0 +1,645 @@
+name: SA Calculator C++ v2.7.1 Reference UI and Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_archive:
+        description: "Repository-relative v2.7.1 source ZIP. Use the supplied repair ZIP filename; leave empty only when the repository root already contains v2.7.1 source."
+        required: false
+        type: string
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sa-calculator-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-and-build:
+    name: Checkout, validate, test and build Android ARM64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    # Do not force GIT_DEFAULT_HASH: checkout must negotiate the remote's
+    # advertised object format (SHA-1 on standard GitHub repositories; SHA-256
+    # where the remote supports it).
+    steps:
+      - name: Checkout repository once (SHA-256 compatible)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify checkout object format and event commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Git version: $(git --version)"
+          echo "Repository object format: $(git rev-parse --show-object-format)"
+          echo "Checked out commit: $(git rev-parse HEAD)"
+          git cat-file -e "${GITHUB_SHA}^{commit}"
+
+      - name: Set up Go for workflow lint
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+
+      - name: Validate the checked-out workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          "$(go env GOPATH)/bin/actionlint" -color "$GITHUB_WORKSPACE/.github/workflows/main.yml"
+
+      - name: Resolve source root without modifying checkout
+        id: source
+        shell: bash
+        env:
+          SOURCE_ARCHIVE_INPUT: ${{ github.event.inputs.source_archive }}
+        run: |
+          set -euo pipefail
+          REPO="$GITHUB_WORKSPACE"
+          SOURCE_ROOT=""
+          INPUT_ARCHIVE="${SOURCE_ARCHIVE_INPUT:-}"
+
+          is_project_root() {
+            local dir="$1"
+            [[ -s "$dir/CMakeLists.txt" &&
+               -s "$dir/src/main.cpp" &&
+               -s "$dir/src/ui/MainWindow.cpp" &&
+               -s "$dir/src/tools/ToolCalculations.cpp" ]]
+          }
+
+          extract_source_archive() {
+            local archive="$1"
+            [[ -f "$archive" ]] || { echo "::error::Source archive not found: $archive" >&2; exit 1; }
+            [[ "$archive" == *.zip ]] || { echo "::error::source_archive must point to a .zip file." >&2; exit 1; }
+            unzip -tq "$archive"
+            EXTRACT="$RUNNER_TEMP/sa-calculator-source"
+            rm -rf "$EXTRACT"
+            mkdir -p "$EXTRACT"
+            unzip -q "$archive" -d "$EXTRACT"
+            mapfile -t ZIP_ROOTS < <(find "$EXTRACT" -type f -name CMakeLists.txt \
+              -not -path '*/build*/*' -not -path '*/.git/*' -printf '%h\n' | sort -u)
+            if (( ${#ZIP_ROOTS[@]} != 1 )); then
+              echo "::error::Expected exactly one CMake project in source archive; found ${#ZIP_ROOTS[@]}." >&2
+              printf '%s\n' "${ZIP_ROOTS[@]:-<none>}" >&2
+              exit 1
+            fi
+            SOURCE_ROOT="${ZIP_ROOTS[0]}"
+          }
+
+          # Explicit source_archive always wins over a stale repository-root
+          # project. This is essential when users upload a repaired ZIP but
+          # have not yet removed the previous source tree.
+          if [[ -n "$INPUT_ARCHIVE" ]]; then
+            case "$INPUT_ARCHIVE" in
+              /*|../*|*/../*|..)
+                echo "::error::source_archive must be a repository-relative path without '..'." >&2
+                exit 1
+                ;;
+            esac
+            extract_source_archive "$REPO/$INPUT_ARCHIVE"
+          else
+            # If the uniquely named current repair archive is present, prefer
+            # it over an older root project. Multiple candidates are rejected
+            # instead of silently selecting a stale or ambiguous build.
+            mapfile -t ARCHIVES < <(find "$REPO" -maxdepth 5 -type f \
+              -name 'SA-Calculator-CPP-v2.7.1-VIDEO36578-TOOLS-MENU-AD-*.zip' \
+              -not -path '*/.git/*' | sort)
+            if (( ${#ARCHIVES[@]} == 1 )); then
+              extract_source_archive "${ARCHIVES[0]}"
+            elif (( ${#ARCHIVES[@]} > 1 )); then
+              echo "::error::Multiple current repair source ZIPs found. Set workflow_dispatch source_archive explicitly." >&2
+              printf '%s\n' "${ARCHIVES[@]}" >&2
+              exit 1
+            elif is_project_root "$REPO"; then
+              SOURCE_ROOT="$REPO"
+            else
+              mapfile -t ROOTS < <(find "$REPO" -mindepth 2 -type f -name CMakeLists.txt \
+                -not -path "$REPO/.git/*" -not -path '*/build*/*' -not -path '*/.git/*' \
+                -printf '%h\n' | sort -u)
+              if (( ${#ROOTS[@]} == 1 )) && is_project_root "${ROOTS[0]}"; then
+                SOURCE_ROOT="${ROOTS[0]}"
+              else
+                echo "::error::No unambiguous SA Calculator project found. Put the source tree at repository root or supply source_archive." >&2
+                echo "Nested CMake roots: ${#ROOTS[@]}." >&2
+                exit 1
+              fi
+            fi
+          fi
+
+          required=(
+            CMakeLists.txt src/main.cpp src/ui/MainWindow.cpp
+            src/tools/ToolCalculations.cpp src/tools/ToolRegistry.cpp
+            tests/tool_calculation_tests.cpp tests/test_qt_android_header_contract.py tests/test_video36578_tools_menu_ad_contract.py scripts/source_contract_audit.py
+            scripts/ui_micro_contract_audit.py
+          )
+          for file in "${required[@]}"; do
+            if [[ ! -s "$SOURCE_ROOT/$file" ]]; then
+              echo "::error title=Incomplete source tree::Missing or empty $file" >&2
+              exit 1
+            fi
+          done
+
+          grep -q 'QT_ANDROID_VERSION_CODE 1099171' "$SOURCE_ROOT/CMakeLists.txt" || {
+            echo "::error::Selected source is not the v2.7.1 video scientific/history reference repair (expected Android versionCode 1099171)." >&2
+            exit 1
+          }
+          grep -Fq '#include <QCoreApplication>' "$SOURCE_ROOT/src/main.cpp" || {
+            echo "::error::Android native-interface source must include the documented QtCore QCoreApplication header." >&2; exit 1;
+          }
+          if grep -Fq '#include <QNativeInterface>' "$SOURCE_ROOT/src/main.cpp"; then
+            echo "::error::Unsupported standalone QNativeInterface include detected; use QCoreApplication for Qt 6.8 QAndroidApplication." >&2; exit 1;
+          fi
+          grep -q 'ui.reference-layout-version", "0") != "5"' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Selected source is missing the v5 Earthrise reference wallpaper migration." >&2
+            exit 1
+          }
+          grep -Fq 'saveSetting("theme.wallpaper", "earthmoon")' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Selected source does not migrate first-run wallpaper to the Earthrise video scene." >&2; exit 1;
+          }
+          grep -Fq 'keypadModeToggle_->setFixedHeight(40)' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Scientific mode switch is missing its 40dp one-touch hit target." >&2; exit 1;
+          }
+          grep -Fq 'QLabel#resultValue { color: #ffffff; font-size: 78px;' "$SOURCE_ROOT/src/ui/GlassTheme.cpp" || {
+            echo "::error::Selected source does not contain the reference white result styling." >&2; exit 1;
+          }
+          grep -Fq 'QFrame#adSurface { background: #f2f2f2;' "$SOURCE_ROOT/src/ui/GlassTheme.cpp" || {
+            echo "::error::Selected source is missing the reference light ad reservation surface." >&2; exit 1;
+          }
+          grep -Fq 'bannerSlot->setFixedHeight(60)' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Selected source has an outdated banner reservation height." >&2; exit 1;
+          }
+          grep -Fq 'menuButton->setText(QString::fromUtf8("☰"))' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Visible hamburger control is missing from the status-row toolbar." >&2; exit 1;
+          }
+          grep -Fq 'getRootWindowInsets' "$SOURCE_ROOT/src/main.cpp" || {
+            echo "::error::Android WindowInsets are not read; banner could overlap the navigation buttons." >&2; exit 1;
+          }
+          grep -Fq 'grid->addWidget(card,index/3,index%3)' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::More Calculators three-column tile grid is missing." >&2; exit 1;
+          }
+          grep -Fq 'runToolPanel(dialog,layout,this)' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Calculator tool detail panels must slide in from the right." >&2; exit 1;
+          }
+          grep -Fq 'addToolNumericPad(layout,&dialog,numericFields)' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Custom one-touch numeric keypad is missing from calculator tool forms." >&2; exit 1;
+          }
+          for tool_id in roi fdrd fuelmileage; do
+            grep -Fq '{"'"$tool_id"'"' "$SOURCE_ROOT/src/tools/ToolCalculations.cpp" || {
+              echo "::error::Missing calculation implementation for $tool_id." >&2; exit 1;
+            }
+          done
+          grep -Fq 'QPushButton#calculatorKey[keyRole="clear"] { background: rgba(226,228,238,0.34)' "$SOURCE_ROOT/src/ui/GlassTheme.cpp" || {
+            echo "::error::Selected source is missing the circular clear-key treatment." >&2; exit 1;
+          }
+          if find "$SOURCE_ROOT/resources/assets" -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.bmp' \) -print -quit | grep -q .; then
+            echo "::error::Raster image assets are not allowed in this no-PNG/no-JPEG package." >&2; exit 1;
+          fi
+          if grep -Eiq '\.(png|jpe?g|webp|bmp)' "$SOURCE_ROOT/resources/resources.qrc"; then
+            echo "::error::Qt resource manifest still references a raster image." >&2; exit 1;
+          fi
+          grep -Fq 'QRadialGradient earth' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Code-rendered Earth/Moon scene is missing." >&2; exit 1;
+          }
+          grep -Fq 'QPainterPath hills' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Code-rendered Halloween scene is missing." >&2; exit 1;
+          }
+          grep -Fq 'scientific_->setGeometry(0, height(), width(), height())' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Scientific sheet must slide up to fill the keypad viewport." >&2; exit 1;
+          }
+          grep -Fq 'setDuration(230)' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Scientific bottom-up animation is missing." >&2; exit 1;
+          }
+          grep -Fq 'scientificPanel->setMinimumHeight(354)' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Scientific content must exceed the reference viewport to enable vertical scrolling." >&2; exit 1;
+          }
+          grep -Fq 'rowBand->setMinimumHeight(54)' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Scientific rows must match the measured 54dp reference row height." >&2; exit 1;
+          }
+          grep -Fq 'class ButtonScrollDragFilter final' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Scientific/history child-button drag scrolling is missing." >&2; exit 1;
+          }
+          grep -Fq 'QEvent::TouchUpdate' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Android touch move forwarding to the scroll area is missing." >&2; exit 1;
+          }
+          grep -Fq 'button->installEventFilter(new ButtonScrollDragFilter(scientificScroll, scientificScroll))' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Scientific child keys are not wired to the Android touch drag filter." >&2; exit 1;
+          }
+          grep -Fq 'QScroller::InputRelease' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Kinetic scroll release handling is missing." >&2; exit 1;
+          }
+          grep -Fq 'QScroller::InputMove' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Vertical drag scrolling from button surfaces is missing." >&2; exit 1;
+          }
+          grep -Fq 'entry->installEventFilter(new ButtonScrollDragFilter(scroll, scroll)' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::History rows must scroll on swipe without restoring an item." >&2; exit 1;
+          }
+          grep -Fq 'setObjectName("scientificRowBand")' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Scientific translucent row bands are missing." >&2; exit 1;
+          }
+          grep -Fq 'setObjectName("historyCalculatorUnderlay")' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::History split-screen calculator underlay is missing." >&2; exit 1;
+          }
+          grep -Fq 'setHistoryComposition(true)' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::History lower Earth wallpaper composition is missing." >&2; exit 1;
+          }
+          grep -Fq 'QLabel("Empty history")' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Centered Empty history state is missing." >&2; exit 1;
+          }
+          grep -Fq 'availableHeight * 63 / 100' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Reference 63/37 History split ratio is missing." >&2; exit 1;
+          }
+          grep -Fq 'setObjectName("historyBackButton")' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::History toolbar back control is missing." >&2; exit 1;
+          }
+          grep -Fq 'setObjectName("historyOverflowButton")' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::History toolbar overflow control is missing." >&2; exit 1;
+          }
+          if grep -Fq 'QStackedLayout::StackOne' "$SOURCE_ROOT/src/ui/MainWindow.cpp"; then
+            echo "::error::Incorrect whole-keypad replacement architecture detected." >&2; exit 1;
+          fi
+          grep -Fq 'bannerLayout->setContentsMargins(11, 4, 11, 4)' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::Reference banner host must keep its ad creative inset above Android navigation." >&2; exit 1;
+          }
+          grep -Fq 'makeCalculatorIcon("clock")' "$SOURCE_ROOT/src/ui/MainWindow.cpp" || {
+            echo "::error::History timeline clock markers are missing." >&2; exit 1;
+          }
+          echo "Selected source root: $SOURCE_ROOT"
+          sha256sum "$SOURCE_ROOT/src/ui/MainWindow.cpp" "$SOURCE_ROOT/src/ui/GlassTheme.cpp" "$SOURCE_ROOT/CMakeLists.txt"
+          echo "SA_SOURCE_ROOT=$SOURCE_ROOT" >> "$GITHUB_ENV"
+          echo "source_root=$SOURCE_ROOT" >> "$GITHUB_OUTPUT"
+          echo "Verified source root: $SOURCE_ROOT"
+          test -s "$GITHUB_WORKSPACE/.github/workflows/main.yml"
+
+      - name: Install portable build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake ninja-build python3 python3-pip \
+            unzip zip openjdk-17-jdk libgl1-mesa-dev libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
+            libxcb-xinerama0 libxcb-xfixes0 tzdata
+
+      - name: Validate source and UI contracts
+        shell: bash
+        env:
+          SA_WORKFLOW_FILE: ${{ github.workspace }}/.github/workflows/main.yml
+        run: |
+          set -euo pipefail
+          cd "$SA_SOURCE_ROOT"
+          python3 scripts/source_contract_audit.py
+          python3 scripts/ui_micro_contract_audit.py
+          python3 -m unittest tests/test_apk_selection.py tests/test_artifact_contract.py tests/test_qt_android_header_contract.py tests/test_asset_optimization.py -v
+
+      - name: GCC strict C++20 regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SA_SOURCE_ROOT"
+          g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
+            tests/tool_calculation_tests.cpp src/tools/ToolCalculations.cpp \
+            -o "$RUNNER_TEMP/sa-gcc-tests"
+          "$RUNNER_TEMP/sa-gcc-tests"
+
+      - name: Clang strict C++20 regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SA_SOURCE_ROOT"
+          clang++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
+            tests/tool_calculation_tests.cpp src/tools/ToolCalculations.cpp \
+            -o "$RUNNER_TEMP/sa-clang-tests"
+          "$RUNNER_TEMP/sa-clang-tests"
+
+      - name: GCC UndefinedBehaviorSanitizer regression
+        shell: bash
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          cd "$SA_SOURCE_ROOT"
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Wpedantic -Werror \
+            -fsanitize=undefined -fno-sanitize-recover=all \
+            tests/tool_calculation_tests.cpp src/tools/ToolCalculations.cpp \
+            -o "$RUNNER_TEMP/sa-ubsan-tests"
+          "$RUNNER_TEMP/sa-ubsan-tests"
+
+      - name: GCC AddressSanitizer and UndefinedBehaviorSanitizer regression
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          cd "$SA_SOURCE_ROOT"
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Wpedantic -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -fno-sanitize-recover=all \
+            tests/tool_calculation_tests.cpp src/tools/ToolCalculations.cpp \
+            -o "$RUNNER_TEMP/sa-asan-tests"
+          "$RUNNER_TEMP/sa-asan-tests"
+
+      - name: Install Qt desktop kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --disable-pip-version-check 'aqtinstall==3.3.0'
+          export PATH="$HOME/.local/bin:$PATH"
+          QT_BASE="$RUNNER_TEMP/Qt"
+          aqt install-qt linux desktop 6.8.3 linux_gcc_64 --outputdir "$QT_BASE"
+          QT_DESKTOP="$QT_BASE/6.8.3/gcc_64"
+          test -s "$QT_DESKTOP/lib/cmake/Qt6/Qt6Config.cmake"
+          echo "QT_DESKTOP=$QT_DESKTOP" >> "$GITHUB_ENV"
+
+      - name: Configure, build and test Linux Qt application
+        id: linux_qt
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SA_SOURCE_ROOT"
+          mkdir -p "$RUNNER_TEMP/reports"
+          cmake -S . -B "$RUNNER_TEMP/build-linux" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DCMAKE_PREFIX_PATH="$QT_DESKTOP" \
+            2>&1 | tee "$RUNNER_TEMP/reports/LINUX-CMAKE-CONFIGURE.log"
+          cmake --build "$RUNNER_TEMP/build-linux" --parallel 2 --verbose \
+            2>&1 | tee "$RUNNER_TEMP/reports/LINUX-CMAKE-BUILD.log"
+          ctest --test-dir "$RUNNER_TEMP/build-linux" --output-on-failure \
+            2>&1 | tee "$RUNNER_TEMP/reports/LINUX-CTEST.log"
+
+      - name: Set up Java 17 for Qt Android Gradle build
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: Install pinned Android SDK and NDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          [[ -n "$SDK_ROOT" && -d "$SDK_ROOT" ]]
+          sdkmanager --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" "platforms;android-36" \
+            "build-tools;36.0.0" "ndk;27.3.13750724"
+          test -s "$SDK_ROOT/platforms/android-36/android.jar"
+          test -x "$SDK_ROOT/build-tools/36.0.0/aapt"
+          test -d "$SDK_ROOT/ndk/27.3.13750724"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$SDK_ROOT/ndk/27.3.13750724" >> "$GITHUB_ENV"
+
+      - name: Install Qt Android ARM64 kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          QT_BASE="$RUNNER_TEMP/Qt"
+          aqt install-qt linux android 6.8.3 android_arm64_v8a --outputdir "$QT_BASE"
+          QT_ANDROID="$QT_BASE/6.8.3/android_arm64_v8a"
+          test -s "$QT_ANDROID/lib/cmake/Qt6/Qt6Config.cmake"
+          test -s "$QT_ANDROID/lib/cmake/Qt6/qt.toolchain.cmake"
+          echo "QT_ANDROID_ROOT=$QT_ANDROID" >> "$GITHUB_ENV"
+
+      - name: Configure Android ARM64 build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SA_SOURCE_ROOT"
+          unset CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH OBJC_INCLUDE_PATH
+          cmake -S . -B "$RUNNER_TEMP/build-android" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$QT_ANDROID_ROOT/lib/cmake/Qt6/qt.toolchain.cmake" \
+            -DQT_HOST_PATH="$QT_DESKTOP" \
+            -DANDROID_SDK_ROOT="$ANDROID_SDK_ROOT" \
+            -DANDROID_NDK="$ANDROID_NDK" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DBUILD_TESTING=OFF
+          test -s "$RUNNER_TEMP/build-android/compile_commands.json"
+
+      - name: Build Android ARM64 APK
+        id: android_build
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/reports"
+          cmake --build "$RUNNER_TEMP/build-android" --target apk --parallel 2 --verbose \
+            2>&1 | tee "$RUNNER_TEMP/reports/ANDROID-CMAKE-BUILD.log"
+
+      - name: Extract full compiler error context
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/reports"
+          SUMMARY="$RUNNER_TEMP/reports/COMPILER-ERROR-SUMMARY.txt"
+          : > "$SUMMARY"
+          for log in "$RUNNER_TEMP/reports/LINUX-CMAKE-BUILD.log" "$RUNNER_TEMP/reports/ANDROID-CMAKE-BUILD.log"; do
+            [[ -s "$log" ]] || continue
+            echo "===== $(basename "$log") =====" >> "$SUMMARY"
+            grep -n -E -B 5 -A 8 '(^|[[:space:]])(fatal )?error:| error generated| errors generated|FAILED:' "$log" >> "$SUMMARY"
+            if ! grep -q -E '(^|[[:space:]])(fatal )?error:| error generated| errors generated|FAILED:' "$log"; then
+              echo 'No compiler error marker found in this log.' >> "$SUMMARY"
+            fi
+          done
+          if [[ ! -s "$SUMMARY" ]]; then echo 'No compiler logs were produced.' > "$SUMMARY"; fi
+
+      - name: Validate, debug-sign, checksum APK and generate release reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIST="$RUNNER_TEMP/dist"
+          REPORTS="$RUNNER_TEMP/reports"
+          # Start from a clean distribution directory so reruns cannot retain
+          # stale APKs from an earlier attempt.
+          rm -rf "$DIST"
+          mkdir -p "$DIST" "$REPORTS"
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/36.0.0"
+          {
+            echo "Git commit: $(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+            echo "Git object format: $(git -C "$GITHUB_WORKSPACE" rev-parse --show-object-format)"
+            echo "Source root: $SA_SOURCE_ROOT"
+            echo "CMake version: $(cmake --version | head -n1)"
+            echo "Android SDK: $ANDROID_SDK_ROOT"
+            echo "Android NDK: $ANDROID_NDK"
+            echo "Qt Android kit: $QT_ANDROID_ROOT"
+          } > "$REPORTS/BUILD-ENVIRONMENT.txt"
+
+          # Qt's CMake `apk` target may leave both the Gradle intermediate
+          # (*-release-unsigned.apk) and the target-level sa_calculator.apk.
+          # They are build outputs for the same app, not two installable
+          # deliverables. Select the canonical Qt target APK first, then
+          # validate package identity and ARM64 contents before accepting it.
+          mapfile -t APKS < <(find "$RUNNER_TEMP/build-android" -type f -name '*.apk' -size +0c \
+            ! -path '*/androidTest/*' ! -path '*/test/*' | sort)
+          printf '%s\n' "${APKS[@]:-<none>}" > "$REPORTS/APK-CANDIDATES.txt"
+          EXPECTED_PACKAGE="$(sed -nE 's/^[[:space:]]*set_property\(TARGET sa_calculator PROPERTY QT_ANDROID_PACKAGE_NAME "([^"]+)"\).*$/\1/p' "$SA_SOURCE_ROOT/CMakeLists.txt" | head -n1)"
+          [[ -n "$EXPECTED_PACKAGE" ]] || { echo "::error::Cannot determine expected Android package name." >&2; exit 1; }
+          VALID_APKS=()
+          for candidate in "${APKS[@]}"; do
+            [[ -s "$candidate" ]] || continue
+            if "$BUILD_TOOLS/aapt" dump badging "$candidate" 2>/dev/null | grep -Fq "package: name='$EXPECTED_PACKAGE'" \
+              && unzip -Z1 "$candidate" 2>/dev/null | grep -Eq '^lib/arm64-v8a/[^/]+\.so$'; then
+              VALID_APKS+=("$candidate")
+            fi
+          done
+          if (( ${#VALID_APKS[@]} == 0 )); then
+            echo "::error::No installable ARM64 APK for package $EXPECTED_PACKAGE was found." >&2
+            printf 'Discovered APKs:\n'; printf '%s\n' "${APKS[@]:-<none>}" >&2
+            exit 1
+          fi
+          # The Qt Android deployment layout nests the target APK under
+          # android-build/ on current Qt 6.8 generators. Do not assume that
+          # sa_calculator.apk is directly under the CMake binary directory.
+          # Select by canonical basename among *already validated* APKs.
+          RAW_APK="$(python3 "$SA_SOURCE_ROOT/scripts/select_android_apk.py" "${VALID_APKS[@]}")"
+          {
+            echo "Selected installable APK: $RAW_APK"
+            echo "Expected package: $EXPECTED_PACKAGE"
+            echo "Discovered APK count: ${#APKS[@]}"
+            echo "Validated app APK count: ${#VALID_APKS[@]}"
+            echo "Selection policy: canonical Qt target output, not Gradle intermediate"
+          } > "$REPORTS/APK-SELECTION.txt"
+          # Keep the selected raw APK only in the temporary build tree.
+          # The downloadable artifact must contain the single signed APK below.
+          "$BUILD_TOOLS/aapt" dump badging "$RAW_APK" > "$REPORTS/APK-BADGING.txt"
+          "$BUILD_TOOLS/aapt" dump permissions "$RAW_APK" > "$REPORTS/APK-PERMISSIONS.txt"
+          unzip -Z1 "$RAW_APK" | grep -Eq '^lib/arm64-v8a/[^/]+\.so$' || {
+            echo "::error::APK does not contain ARM64 native libraries." >&2; exit 1;
+          }
+          python3 - "$SA_SOURCE_ROOT/CMakeLists.txt" "$REPORTS/APK-BADGING.txt" "$REPORTS/APK-PERMISSIONS.txt" <<'PYVALIDATE'
+          import pathlib, re, sys
+          cmake = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')
+          badging = pathlib.Path(sys.argv[2]).read_text(encoding='utf-8')
+          permissions = pathlib.Path(sys.argv[3]).read_text(encoding='utf-8')
+          def cmake_value(pattern, label):
+              m = re.search(pattern, cmake)
+              if not m: raise SystemExit(f"Missing {label} in CMakeLists.txt")
+              return m.group(1)
+          expected = {
+              'package': cmake_value(r'QT_ANDROID_PACKAGE_NAME\s+"([^"]+)"', 'Android package name'),
+              'versionCode': cmake_value(r'QT_ANDROID_VERSION_CODE\s+(\d+)', 'Android version code'),
+              'versionName': cmake_value(r'QT_ANDROID_VERSION_NAME\s+"([^"]+)"', 'Android version name'),
+              'minSdk': cmake_value(r'QT_ANDROID_MIN_SDK_VERSION\s+(\d+)', 'Android minimum SDK'),
+              'targetSdk': cmake_value(r'QT_ANDROID_TARGET_SDK_VERSION\s+(\d+)', 'Android target SDK'),
+          }
+          package = re.search(r"^package: name='([^']+)' versionCode='([^']+)' versionName='([^']*)'", badging, re.M)
+          if not package: raise SystemExit('aapt did not emit a valid package metadata line')
+          actual = dict(zip(('package','versionCode','versionName'), package.groups()))
+          for key, value in actual.items():
+              if value != expected[key]: raise SystemExit(f"APK {key} mismatch: expected {expected[key]!r}, got {value!r}")
+          for key, pattern in [('minSdk', r"^sdkVersion:'([^']+)'"), ('targetSdk', r"^targetSdkVersion:'([^']+)'")]:
+              m = re.search(pattern, badging, re.M)
+              if not m or m.group(1) != expected[key]: raise SystemExit(f"APK {key} mismatch: expected {expected[key]}")
+          if 'android.permission.INTERNET' not in permissions:
+              raise SystemExit('APK is missing android.permission.INTERNET')
+          if not re.search(r"^native-code:.*'arm64-v8a'", badging, re.M):
+              raise SystemExit('aapt badging does not report arm64-v8a native code')
+          pathlib.Path(sys.argv[2]).with_name('APK-VALIDATION.txt').write_text(
+              '\n'.join(f'{k}={v}' for k,v in expected.items())+'\nABI=arm64-v8a\nINTERNET_PERMISSION=present\n', encoding='utf-8')
+          print('APK metadata, SDK levels, ABI and required permission validated.')
+          PYVALIDATE
+
+          ALIGNED="$RUNNER_TEMP/sa-calculator-aligned.apk"
+          FINAL="$DIST/SA-Calculator-CPP-v2.7.1-Android-ARM64.apk"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/sa-debug.keystore" \
+            -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname 'CN=Android Debug,O=Android,C=US' -noprompt
+          "$BUILD_TOOLS/apksigner" sign --ks "$RUNNER_TEMP/sa-debug.keystore" \
+            --ks-key-alias androiddebugkey --ks-pass pass:android \
+            --key-pass pass:android --v1-signing-enabled true \
+            --v2-signing-enabled true --out "$FINAL" "$ALIGNED"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$FINAL" \
+            > "$REPORTS/APK-SIGNATURE-VERIFICATION.txt"
+          "$BUILD_TOOLS/zipalign" -c -p 4 "$FINAL"
+          # Hard guard: a successful release artifact has exactly one APK,
+          # and it is the final signed deliverable (never the unsigned input).
+          mapfile -t DIST_APKS < <(find "$DIST" -maxdepth 1 -type f -name '*.apk' -size +0c | sort)
+          if (( ${#DIST_APKS[@]} != 1 )) || [[ "${DIST_APKS[0]:-}" != "$FINAL" ]]; then
+            echo "::error::Distribution must contain exactly one APK: $FINAL" >&2
+            printf 'Found APKs:\n%s\n' "${DIST_APKS[@]:-<none>}" >&2
+            exit 1
+          fi
+          unzip -t "$FINAL" > "$REPORTS/APK-ZIP-INTEGRITY.txt"
+          sha256sum "$FINAL" > "$DIST/SHA256SUMS.txt"
+          cp "$REPORTS"/* "$DIST/"
+          {
+            echo 'Status: PASS'
+            echo 'Signing: DEBUG SIGNED with an ephemeral CI key (not a production release key).'
+            echo 'Install note: uninstall an existing build signed with a different certificate before installing this APK.'
+            echo "APK: $(basename "$FINAL")"
+            echo "SHA-256: $(cut -d' ' -f1 "$DIST/SHA256SUMS.txt")"
+          } > "$DIST/RELEASE-REPORT.md"
+
+      - name: Collect CI diagnostics even when a prior step fails
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/dist" "$RUNNER_TEMP/reports"
+          {
+            echo "Workflow: $GITHUB_WORKFLOW"
+            echo "Event: $GITHUB_EVENT_NAME"
+            echo "Ref: $GITHUB_REF"
+            echo "SHA: $GITHUB_SHA"
+            echo "Runner: $RUNNER_OS"
+            echo "Git: $(git --version 2>&1)"
+            echo "Source root: ${SA_SOURCE_ROOT:-not-resolved}"
+            echo "Android SDK: ${ANDROID_SDK_ROOT:-not-configured}"
+            echo "Qt Android: ${QT_ANDROID_ROOT:-not-configured}"
+            echo "Build directory: $RUNNER_TEMP/build-android"
+            find "$RUNNER_TEMP/build-android" -type f \( -name '*.apk' -o -name '*.log' \) -printf '%p (%s bytes)\n' 2>/dev/null
+          } > "$RUNNER_TEMP/dist/CI-DIAGNOSTICS.txt"
+          if [[ -d "$RUNNER_TEMP/reports" ]]; then cp -n "$RUNNER_TEMP/reports"/* "$RUNNER_TEMP/dist/" 2>/dev/null || true; fi
+
+      - name: Upload Android ARM64 APK and CI reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SA-Calculator-CPP-v2.7.1-Android-ARM64-and-reports
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Enforce Linux and Android build outcomes
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.linux_qt.outcome }}" != "success" ]]; then
+            echo "::error::Linux Qt configure/build/test failed. Full compiler diagnostics are in LINUX-CMAKE-BUILD.log; Android build was still attempted independently." >&2
+            exit 1
+          fi
+          if [[ "${{ steps.source.outcome }}" != "success" ]]; then
+            echo "::error::Source resolution failed." >&2
+            exit 1
+          fi
+          if [[ "${{ steps.android_build.outcome }}" != "success" ]]; then
+            echo "::error::Android ARM64 compilation failed. See ANDROID-CMAKE-BUILD.log and COMPILER-ERROR-SUMMARY.txt in the uploaded diagnostics artifact." >&2
+            exit 1
+          fi
+          if [[ ! -s "$RUNNER_TEMP/dist/SA-Calculator-CPP-v2.7.1-Android-ARM64.apk" ]]; then
+            echo "::error::Android ARM64 APK was not produced." >&2
+            exit 1
+          fi
